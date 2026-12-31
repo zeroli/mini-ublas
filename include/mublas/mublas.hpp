@@ -1,0 +1,6 @@
+// mini-ublas 总头文件：包含本库的全部公共组件。
+// 随着各步骤的实现，这里会逐步加入新的头文件。
+#pragma once
+
+#define MUBLAS_VERSION_MAJOR 0
+#define MUBLAS_VERSION_MINOR 0
