@@ -3,9 +3,12 @@
 #pragma once
 
 #define MUBLAS_VERSION_MAJOR 0
-#define MUBLAS_VERSION_MINOR 2
+#define MUBLAS_VERSION_MINOR 3
 
 #include "config.hpp"
 #include "traits.hpp"
 #include "functional.hpp"
 #include "storage.hpp"
+#include "expression.hpp"
+#include "vector_expression.hpp"
+#include "vector.hpp"

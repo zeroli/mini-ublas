@@ -24,6 +24,10 @@ struct is_complex<std::complex<T>> : std::true_type {};
 template <class T>
 inline constexpr bool is_complex_v = is_complex<T>::value;
 
+// "标量"：算术类型或复数。用来约束 v * s 这类运算符，避免与 v * w 混淆
+template <class T>
+inline constexpr bool is_scalar_type_v = std::is_arithmetic_v<T> || is_complex_v<T>;
+
 // ---------------------------------------------------------------------------
 // type_traits<T>：实数版本
 // ---------------------------------------------------------------------------
