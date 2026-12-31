@@ -160,4 +160,132 @@ public:
     using base_type::operator=;
 };
 
+// ===========================================================================
+// 特殊向量：只读、不占 O(n) 存储
+//   zero_vector<T>(n)          全零            —— 稀疏，迭代器为空
+//   unit_vector<T>(n, k)       第 k 个分量为 1 —— 稀疏，迭代器只有一个元素
+//   scalar_vector<T>(n, s)     全为 s          —— 稠密
+// 把 zero / unit 声明为 sparse_tag 之后，v += unit_vector 只会触碰一个元素，
+// 这是存储类别分派的一个直观例子。
+// ===========================================================================
+namespace detail {
+
+// 至多含一个元素的稀疏迭代器
+template <class T>
+class single_element_iterator {
+public:
+    using iterator_category = std::forward_iterator_tag;
+    using value_type = T;
+    using difference_type = std::ptrdiff_t;
+    using reference = T;
+    using pointer = void;
+
+    single_element_iterator() = default;
+    single_element_iterator(size_type index, T value, bool at_end) : index_(index), value_(value), end_(at_end) {}
+
+    T operator*() const { return value_; }
+    size_type index() const { return index_; }
+    single_element_iterator& operator++() { end_ = true; return *this; }
+    friend bool operator==(const single_element_iterator& a, const single_element_iterator& b) { return a.end_ == b.end_; }
+    friend bool operator!=(const single_element_iterator& a, const single_element_iterator& b) { return a.end_ != b.end_; }
+
+private:
+    size_type index_ = 0;
+    T value_{};
+    bool end_ = true;
+};
+
+}  // namespace detail
+
+template <class T>
+class zero_vector : public vector_container<zero_vector<T>> {
+public:
+    using value_type = T;
+    using const_reference = T;
+    using reference = T;
+    using storage_category = sparse_tag;
+    using const_closure_type = zero_vector;
+    using closure_type = zero_vector;
+    using const_iterator = detail::single_element_iterator<T>;
+    using iterator = const_iterator;
+
+    zero_vector() = default;
+    explicit zero_vector(size_type n) : size_(n) {}
+
+    size_type size() const { return size_; }
+    void resize(size_type n, bool = true) { size_ = n; }
+    const_reference operator()(size_type i) const {
+        MUBLAS_CHECK_INDEX(i, size_);
+        return T();
+    }
+    const_reference operator[](size_type i) const { return (*this)(i); }
+
+    const_iterator begin() const { return const_iterator(); }
+    const_iterator end() const { return const_iterator(); }
+
+private:
+    size_type size_ = 0;
+};
+
+template <class T>
+class unit_vector : public vector_container<unit_vector<T>> {
+public:
+    using value_type = T;
+    using const_reference = T;
+    using reference = T;
+    using storage_category = sparse_tag;
+    using const_closure_type = unit_vector;
+    using closure_type = unit_vector;
+    using const_iterator = detail::single_element_iterator<T>;
+    using iterator = const_iterator;
+
+    unit_vector() = default;
+    unit_vector(size_type n, size_type index) : size_(n), index_(index) { MUBLAS_CHECK_INDEX(index, n); }
+
+    size_type size() const { return size_; }
+    size_type index() const { return index_; }
+    const_reference operator()(size_type i) const {
+        MUBLAS_CHECK_INDEX(i, size_);
+        return i == index_ ? T(1) : T();
+    }
+    const_reference operator[](size_type i) const { return (*this)(i); }
+
+    const_iterator begin() const { return const_iterator(index_, T(1), size_ == 0); }
+    const_iterator end() const { return const_iterator(); }
+
+private:
+    size_type size_ = 0;
+    size_type index_ = 0;
+};
+
+template <class T>
+class scalar_vector : public vector_container<scalar_vector<T>> {
+public:
+    using value_type = T;
+    using const_reference = T;
+    using reference = T;
+    using storage_category = dense_tag;
+    using const_closure_type = scalar_vector;
+    using closure_type = scalar_vector;
+    using const_iterator = indexed_iterator<const scalar_vector, const_reference>;
+    using iterator = const_iterator;
+
+    scalar_vector() = default;
+    scalar_vector(size_type n, const T& value = T(1)) : size_(n), value_(value) {}
+
+    size_type size() const { return size_; }
+    const_reference operator()(size_type i) const {
+        MUBLAS_CHECK_INDEX(i, size_);
+        return value_;
+    }
+    const_reference operator[](size_type i) const { return (*this)(i); }
+
+    const_iterator begin() const { return const_iterator(*this, 0); }
+    const_iterator end() const { return const_iterator(*this, size_); }
+
+private:
+    size_type size_ = 0;
+    T value_{};
+};
+
 }  // namespace mublas
