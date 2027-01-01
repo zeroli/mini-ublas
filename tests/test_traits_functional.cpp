@@ -78,7 +78,9 @@ TEST(assign_functors) {
 TEST(storage_category_combination) {
     static_assert(std::is_same_v<binary_storage_t<sparse_tag, sparse_tag>, sparse_tag>);
     static_assert(std::is_same_v<binary_storage_t<sparse_tag, dense_tag>, dense_tag>);
-    static_assert(std::is_same_v<binary_storage_t<packed_tag, packed_tag>, dense_tag>);
+    static_assert(std::is_same_v<binary_storage_t<packed_tag, packed_tag>, packed_tag>);
+    static_assert(std::is_same_v<binary_storage_t<packed_tag, sparse_tag>, packed_tag>);
+    static_assert(std::is_same_v<binary_storage_t<packed_tag, dense_tag>, dense_tag>);
 }
 
 TEST(layouts) {

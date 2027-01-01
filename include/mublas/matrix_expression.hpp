@@ -1,0 +1,306 @@
+// matrix_expression.hpp —— 矩阵表达式节点与运算符
+//
+//   matrix_unary1<E, F>            逐元素一元：-m, conj(m), real(m), imag(m)
+//   matrix_unary2<E, F>            转置类：trans(m) = m^T, herm(m) = conj(m)^T
+//   matrix_binary<E1, E2, F>       逐元素二元：m1 + m2, m1 - m2, element_prod, element_div
+//   matrix_binary_scalar1/2        s * m, m * s, m / s
+//
+// 每个节点除 operator()(i, j) 外还实现 visit_row / visit_col，把"结构感知遍历"
+// 沿表达式树向下传递：例如 trans(m).visit_row(i) 就是 m.visit_col(i)。
+#pragma once
+
+#include "expression.hpp"
+
+#include <utility>
+#include <vector>
+
+namespace mublas {
+
+namespace detail {
+
+// 归并两条"按下标递增"的稀疏序列：并集上的每个下标调用一次 f(k, F(a_k, b_k))，缺失侧取 0
+template <class F, class V1, class V2, class Fn>
+void merge_sparse(const std::vector<std::pair<size_type, V1>>& a, const std::vector<std::pair<size_type, V2>>& b,
+                  Fn&& f) {
+    size_type p = 0, q = 0;
+    while (p < a.size() || q < b.size()) {
+        if (q == b.size() || (p < a.size() && a[p].first < b[q].first)) {
+            f(a[p].first, F::apply(a[p].second, V2()));
+            ++p;
+        } else if (p == a.size() || b[q].first < a[p].first) {
+            f(b[q].first, F::apply(V1(), b[q].second));
+            ++q;
+        } else {
+            f(a[p].first, F::apply(a[p].second, b[q].second));
+            ++p;
+            ++q;
+        }
+    }
+}
+
+}  // namespace detail
+
+// ===========================================================================
+// matrix_unary1<E, F>：r(i, j) = F(e(i, j))，结构与 e 相同
+// ===========================================================================
+template <class E, class F>
+class matrix_unary1 : public matrix_expression<matrix_unary1<E, F>> {
+    using closure_e = typename E::const_closure_type;
+
+public:
+    using value_type = typename F::result_type;
+    using const_reference = value_type;
+    using reference = value_type;
+    using storage_category = typename E::storage_category;
+    using const_closure_type = matrix_unary1;
+    using closure_type = matrix_unary1;
+
+    explicit matrix_unary1(const E& e) : e_(e) {}
+
+    size_type size1() const { return e_.size1(); }
+    size_type size2() const { return e_.size2(); }
+    const_reference operator()(size_type i, size_type j) const { return F::apply(e_(i, j)); }
+
+    template <class Fn>
+    void visit_row(size_type i, Fn&& f) const {
+        e_.visit_row(i, [&](size_type j, const auto& v) { f(j, F::apply(v)); });
+    }
+    template <class Fn>
+    void visit_col(size_type j, Fn&& f) const {
+        e_.visit_col(j, [&](size_type i, const auto& v) { f(i, F::apply(v)); });
+    }
+
+private:
+    closure_e e_;
+};
+
+// ===========================================================================
+// matrix_unary2<E, F>：r(i, j) = F(e(j, i))  —— 转置；行访问变为列访问
+// ===========================================================================
+template <class E, class F>
+class matrix_unary2 : public matrix_expression<matrix_unary2<E, F>> {
+    using closure_e = typename E::const_closure_type;
+
+public:
+    using value_type = typename F::result_type;
+    using const_reference = value_type;
+    using reference = value_type;
+    using storage_category = typename E::storage_category;
+    using const_closure_type = matrix_unary2;
+    using closure_type = matrix_unary2;
+
+    explicit matrix_unary2(const E& e) : e_(e) {}
+
+    size_type size1() const { return e_.size2(); }
+    size_type size2() const { return e_.size1(); }
+    const_reference operator()(size_type i, size_type j) const { return F::apply(e_(j, i)); }
+
+    template <class Fn>
+    void visit_row(size_type i, Fn&& f) const {
+        e_.visit_col(i, [&](size_type j, const auto& v) { f(j, F::apply(v)); });
+    }
+    template <class Fn>
+    void visit_col(size_type j, Fn&& f) const {
+        e_.visit_row(j, [&](size_type i, const auto& v) { f(i, F::apply(v)); });
+    }
+
+    const closure_e& expression() const { return e_; }
+
+private:
+    closure_e e_;
+};
+
+// ===========================================================================
+// matrix_binary<E1, E2, F>：r(i, j) = F(e1(i, j), e2(i, j))
+// ===========================================================================
+template <class E1, class E2, class F>
+class matrix_binary : public matrix_expression<matrix_binary<E1, E2, F>> {
+    using closure_e1 = typename E1::const_closure_type;
+    using closure_e2 = typename E2::const_closure_type;
+    using value1 = typename E1::value_type;
+    using value2 = typename E2::value_type;
+
+public:
+    using value_type = typename F::result_type;
+    using const_reference = value_type;
+    using reference = value_type;
+    using storage_category = binary_storage_t<typename E1::storage_category, typename E2::storage_category>;
+    using const_closure_type = matrix_binary;
+    using closure_type = matrix_binary;
+
+    matrix_binary(const E1& e1, const E2& e2) : e1_(e1), e2_(e2) {
+        MUBLAS_CHECK_SIZE(e1.size1(), e2.size1());
+        MUBLAS_CHECK_SIZE(e1.size2(), e2.size2());
+    }
+
+    size_type size1() const { return e1_.size1(); }
+    size_type size2() const { return e1_.size2(); }
+    const_reference operator()(size_type i, size_type j) const { return F::apply(e1_(i, j), e2_(i, j)); }
+
+    // 稠密：逐个求值；结构化/稀疏：分别收集两侧的结构非零元后归并
+    template <class Fn>
+    void visit_row(size_type i, Fn&& f) const {
+        if constexpr (is_dense_v<storage_category>) {
+            for (size_type j = 0; j < size2(); ++j) f(j, (*this)(i, j));
+        } else {
+            std::vector<std::pair<size_type, value1>> a;
+            std::vector<std::pair<size_type, value2>> b;
+            e1_.visit_row(i, [&](size_type j, const value1& v) { a.emplace_back(j, v); });
+            e2_.visit_row(i, [&](size_type j, const value2& v) { b.emplace_back(j, v); });
+            detail::merge_sparse<F>(a, b, f);
+        }
+    }
+    template <class Fn>
+    void visit_col(size_type j, Fn&& f) const {
+        if constexpr (is_dense_v<storage_category>) {
+            for (size_type i = 0; i < size1(); ++i) f(i, (*this)(i, j));
+        } else {
+            std::vector<std::pair<size_type, value1>> a;
+            std::vector<std::pair<size_type, value2>> b;
+            e1_.visit_col(j, [&](size_type i, const value1& v) { a.emplace_back(i, v); });
+            e2_.visit_col(j, [&](size_type i, const value2& v) { b.emplace_back(i, v); });
+            detail::merge_sparse<F>(a, b, f);
+        }
+    }
+
+private:
+    closure_e1 e1_;
+    closure_e2 e2_;
+};
+
+// ===========================================================================
+// matrix_binary_scalar1<T1, E2, F>：r(i, j) = F(s, e(i, j))
+// ===========================================================================
+template <class T1, class E2, class F>
+class matrix_binary_scalar1 : public matrix_expression<matrix_binary_scalar1<T1, E2, F>> {
+    using closure_e = typename E2::const_closure_type;
+
+public:
+    using value_type = typename F::result_type;
+    using const_reference = value_type;
+    using reference = value_type;
+    using storage_category = typename E2::storage_category;
+    using const_closure_type = matrix_binary_scalar1;
+    using closure_type = matrix_binary_scalar1;
+
+    matrix_binary_scalar1(const T1& s, const E2& e) : s_(s), e_(e) {}
+
+    size_type size1() const { return e_.size1(); }
+    size_type size2() const { return e_.size2(); }
+    const_reference operator()(size_type i, size_type j) const { return F::apply(s_, e_(i, j)); }
+
+    template <class Fn>
+    void visit_row(size_type i, Fn&& f) const {
+        e_.visit_row(i, [&](size_type j, const auto& v) { f(j, F::apply(s_, v)); });
+    }
+    template <class Fn>
+    void visit_col(size_type j, Fn&& f) const {
+        e_.visit_col(j, [&](size_type i, const auto& v) { f(i, F::apply(s_, v)); });
+    }
+
+private:
+    T1 s_;
+    closure_e e_;
+};
+
+// ===========================================================================
+// matrix_binary_scalar2<E1, T2, F>：r(i, j) = F(e(i, j), s)
+// ===========================================================================
+template <class E1, class T2, class F>
+class matrix_binary_scalar2 : public matrix_expression<matrix_binary_scalar2<E1, T2, F>> {
+    using closure_e = typename E1::const_closure_type;
+
+public:
+    using value_type = typename F::result_type;
+    using const_reference = value_type;
+    using reference = value_type;
+    using storage_category = typename E1::storage_category;
+    using const_closure_type = matrix_binary_scalar2;
+    using closure_type = matrix_binary_scalar2;
+
+    matrix_binary_scalar2(const E1& e, const T2& s) : e_(e), s_(s) {}
+
+    size_type size1() const { return e_.size1(); }
+    size_type size2() const { return e_.size2(); }
+    const_reference operator()(size_type i, size_type j) const { return F::apply(e_(i, j), s_); }
+
+    template <class Fn>
+    void visit_row(size_type i, Fn&& f) const {
+        e_.visit_row(i, [&](size_type j, const auto& v) { f(j, F::apply(v, s_)); });
+    }
+    template <class Fn>
+    void visit_col(size_type j, Fn&& f) const {
+        e_.visit_col(j, [&](size_type i, const auto& v) { f(i, F::apply(v, s_)); });
+    }
+
+private:
+    closure_e e_;
+    T2 s_;
+};
+
+// ===========================================================================
+// 运算符与函数
+// ===========================================================================
+template <class E>
+auto operator-(const matrix_expression<E>& e) {
+    return matrix_unary1<E, scalar_negate<typename E::value_type>>(e());
+}
+template <class E>
+auto conj(const matrix_expression<E>& e) {
+    return matrix_unary1<E, scalar_conj<typename E::value_type>>(e());
+}
+template <class E>
+auto real(const matrix_expression<E>& e) {
+    return matrix_unary1<E, scalar_real<typename E::value_type>>(e());
+}
+template <class E>
+auto imag(const matrix_expression<E>& e) {
+    return matrix_unary1<E, scalar_imag<typename E::value_type>>(e());
+}
+template <class E>
+auto trans(const matrix_expression<E>& e) {
+    return matrix_unary2<E, scalar_identity<typename E::value_type>>(e());
+}
+template <class E>
+auto herm(const matrix_expression<E>& e) {
+    return matrix_unary2<E, scalar_conj<typename E::value_type>>(e());
+}
+
+template <class E1, class E2>
+auto operator+(const matrix_expression<E1>& e1, const matrix_expression<E2>& e2) {
+    using F = scalar_plus<typename E1::value_type, typename E2::value_type>;
+    return matrix_binary<E1, E2, F>(e1(), e2());
+}
+template <class E1, class E2>
+auto operator-(const matrix_expression<E1>& e1, const matrix_expression<E2>& e2) {
+    using F = scalar_minus<typename E1::value_type, typename E2::value_type>;
+    return matrix_binary<E1, E2, F>(e1(), e2());
+}
+template <class E1, class E2>
+auto element_prod(const matrix_expression<E1>& e1, const matrix_expression<E2>& e2) {
+    using F = scalar_multiplies<typename E1::value_type, typename E2::value_type>;
+    return matrix_binary<E1, E2, F>(e1(), e2());
+}
+template <class E1, class E2>
+auto element_div(const matrix_expression<E1>& e1, const matrix_expression<E2>& e2) {
+    using F = scalar_divides<typename E1::value_type, typename E2::value_type>;
+    return matrix_binary<E1, E2, F>(e1(), e2());
+}
+
+template <class T1, class E2, class = std::enable_if_t<is_scalar_type_v<T1>>>
+auto operator*(const T1& s, const matrix_expression<E2>& e) {
+    using F = scalar_multiplies<T1, typename E2::value_type>;
+    return matrix_binary_scalar1<T1, E2, F>(s, e());
+}
+template <class E1, class T2, class = std::enable_if_t<is_scalar_type_v<T2>>>
+auto operator*(const matrix_expression<E1>& e, const T2& s) {
+    using F = scalar_multiplies<typename E1::value_type, T2>;
+    return matrix_binary_scalar2<E1, T2, F>(e(), s);
+}
+template <class E1, class T2, class = std::enable_if_t<is_scalar_type_v<T2>>>
+auto operator/(const matrix_expression<E1>& e, const T2& s) {
+    using F = scalar_divides<typename E1::value_type, T2>;
+    return matrix_binary_scalar2<E1, T2, F>(e(), s);
+}
+
+}  // namespace mublas

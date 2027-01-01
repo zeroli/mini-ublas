@@ -27,9 +27,14 @@ inline constexpr bool is_sparse_v = std::is_same_v<Tag, sparse_tag>;
 template <class Tag>
 inline constexpr bool is_packed_v = std::is_same_v<Tag, packed_tag>;
 
-// 二元表达式的存储类别：只有两边都稀疏，结果才按稀疏处理；否则按稠密处理
+// 二元表达式的存储类别：
+//   两边都稀疏              -> sparse（只需遍历两边非零元的并集）
+//   两边都非稠密（含 packed）-> packed（结构仍然受限，按结构遍历）
+//   否则                    -> dense
 template <class A, class B>
-using binary_storage_t = std::conditional_t<is_sparse_v<A> && is_sparse_v<B>, sparse_tag, dense_tag>;
+using binary_storage_t =
+    std::conditional_t<is_sparse_v<A> && is_sparse_v<B>, sparse_tag,
+                       std::conditional_t<!is_dense_v<A> && !is_dense_v<B>, packed_tag, dense_tag>>;
 
 // ===========================================================================
 // 2. 标量一元函子：result_type apply(argument)

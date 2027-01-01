@@ -162,4 +162,87 @@ noalias_proxy<C&&> noalias(C&& c) {
     return noalias_proxy<C&&>(std::forward<C>(c));
 }
 
+// ===========================================================================
+// 矩阵 CRTP 基类
+//
+// 结构感知遍历（visitor）：
+//   e.visit_row(i, f)  对第 i 行中"结构上可能非零"的元素按列号递增调用 f(j, value)
+//   e.visit_col(j, f)  对第 j 列中"结构上可能非零"的元素按行号递增调用 f(i, value)
+// 基类给出遍历全部元素的默认实现；带状、三角、稀疏矩阵以及相关表达式节点覆盖它。
+// 调用方总是通过派生类对象调用（e().visit_row），因此派生类的同名函数会"隐藏"
+// 这里的默认版本——这就是 CRTP 下的静态"重写"。
+// ===========================================================================
+template <class E>
+class matrix_expression {
+public:
+    using expression_type = E;
+
+    const E& operator()() const { return static_cast<const E&>(*this); }
+    E& operator()() { return static_cast<E&>(*this); }
+
+    template <class F>
+    void visit_row(size_type i, F&& f) const {
+        const E& e = (*this)();
+        const size_type n = e.size2();
+        for (size_type j = 0; j < n; ++j) f(j, e(i, j));
+    }
+    template <class F>
+    void visit_col(size_type j, F&& f) const {
+        const E& e = (*this)();
+        const size_type m = e.size1();
+        for (size_type i = 0; i < m; ++i) f(i, e(i, j));
+    }
+
+protected:
+    matrix_expression() = default;
+    ~matrix_expression() = default;
+};
+
+template <class C>
+class matrix_container : public matrix_expression<C> {
+public:
+    using container_type = C;
+    using matrix_expression<C>::operator();
+
+protected:
+    matrix_container() = default;
+    ~matrix_container() = default;
+};
+
+// matrix_reference<E>：矩阵容器的闭包，语义同 vector_reference
+template <class E>
+class matrix_reference : public matrix_expression<matrix_reference<E>> {
+    using plain_type = std::remove_const_t<E>;
+
+public:
+    using referred_type = E;
+    using value_type = typename plain_type::value_type;
+    using const_reference = typename plain_type::const_reference;
+    using reference = std::conditional_t<std::is_const_v<E>, const_reference, typename plain_type::reference>;
+    using storage_category = typename plain_type::storage_category;
+    using const_closure_type = matrix_reference;
+    using closure_type = matrix_reference;
+
+    explicit matrix_reference(E& e) : e_(&e) {}
+
+    E& expression() const { return *e_; }
+
+    size_type size1() const { return e_->size1(); }
+    size_type size2() const { return e_->size2(); }
+    reference operator()(size_type i, size_type j) const { return (*e_)(i, j); }
+
+    // 必须转发访问者，否则会退化为基类的"遍历全部"
+    template <class F>
+    void visit_row(size_type i, F&& f) const {
+        static_cast<const plain_type&>(*e_).visit_row(i, std::forward<F>(f));
+    }
+    template <class F>
+    void visit_col(size_type j, F&& f) const {
+        static_cast<const plain_type&>(*e_).visit_col(j, std::forward<F>(f));
+    }
+
+private:
+    E* e_;
+};
+
 }  // namespace mublas
