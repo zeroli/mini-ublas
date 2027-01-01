@@ -12,6 +12,7 @@
 // blas_3（矩阵-矩阵，第 11 步）三个命名空间。
 #pragma once
 
+#include "matrix.hpp"
 #include "vector.hpp"
 
 #include <cmath>
@@ -306,4 +307,94 @@ void rotmg(T& d1, T& d2, T& x1, const T& y1, T (&param)[5]) {
 }
 
 }  // namespace blas_1
+
+namespace detail {
+
+// 推断矩阵表达式"底层数据"的布局，用来为 gmv 选择访存友好的循环顺序：
+//   matrix<T, L>        -> L
+//   matrix_reference<M> -> M 的布局
+//   trans(e) / herm(e)  -> e 布局的转置（列主序矩阵的转置按行是连续的）
+//   其他表达式           -> row_major
+template <class E>
+struct preferred_layout {
+    using type = layout_of_t<E>;
+};
+template <class E>
+using preferred_layout_t = typename preferred_layout<E>::type;
+template <class E>
+struct preferred_layout<matrix_reference<E>> {
+    using type = preferred_layout_t<std::remove_const_t<E>>;
+};
+template <class E, class F>
+struct preferred_layout<matrix_unary2<E, F>> {
+    using type = typename preferred_layout_t<E>::transposed_layout;
+};
+
+// t = A x，按 A 的布局选择"点积形式"或"axpy 形式"
+template <class T, class E1, class E2>
+vector<T> gemv_kernel(const matrix_expression<E1>& ae, const vector_expression<E2>& ax) {
+    const E1& a = ae();
+    const E2& x = ax();
+    MUBLAS_CHECK_SIZE(a.size2(), x.size());
+    vector<T> t(a.size1(), T());
+    if constexpr (is_row_major_v<preferred_layout_t<E1>>) {
+        // 行主序：t(i) = <A 的第 i 行, x>，内层连续访问一行
+        for (size_type i = 0; i < a.size1(); ++i) {
+            T s = T();
+            a.visit_row(i, [&](size_type j, const auto& v) { s += T(v) * T(x(j)); });
+            t(i) = s;
+        }
+    } else {
+        // 列主序：t += x(j) * (A 的第 j 列)，内层连续访问一列；x(j) == 0 时整列跳过
+        for (size_type j = 0; j < a.size2(); ++j) {
+            const T xj = x(j);
+            if (xj == T()) continue;
+            a.visit_col(j, [&](size_type i, const auto& v) { t(i) += T(v) * xj; });
+        }
+    }
+    return t;
+}
+
+}  // namespace detail
+
+// ===========================================================================
+// blas_2：O(n²) 的矩阵-向量运算（一般矩阵部分；三角/对称/Hermitian 见第 10 步）
+// ===========================================================================
+namespace blas_2 {
+
+// gmv: y = beta * y + alpha * A x          Fortran: ?gemv（以及 ?gbmv，当 A 为带状矩阵时）
+// Fortran 的 TRANS 参数在这里用表达式表达：传 trans(A) 或 herm(A) 即可。
+// 先把 A x 求到临时量中，所以 y 与 x 可以是同一个向量。
+// 与 Fortran 相同：beta == 0 时不读取 y 的旧值（y 中的 NaN 不会传播）。
+template <class V, class T1, class T2, class E1, class E2>
+V&& gmv(V&& y, const T1& beta, const T2& alpha, const matrix_expression<E1>& a, const vector_expression<E2>& x) {
+    using T = promote_t<typename E1::value_type, typename E2::value_type>;
+    MUBLAS_CHECK_SIZE(y.size(), a().size1());
+    vector<T> t = detail::gemv_kernel<T>(a, x);
+    if (beta == T1(0)) {
+        y.assign(alpha * t);
+    } else {
+        if (beta != T1(1)) y *= beta;
+        y.plus_assign(alpha * t);
+    }
+    return std::forward<V>(y);
+}
+
+// gr: A += alpha * x yᵀ                     Fortran: sger / dger / cgeru / zgeru
+// 先复制 x、y（O(n) 的代价），这样 x、y 可以是 A 的行/列视图，结果仍然正确。
+template <class M, class T, class E1, class E2>
+M&& gr(M&& a, const T& alpha, const vector_expression<E1>& x, const vector_expression<E2>& y) {
+    vector<typename E1::value_type> xt(x);
+    vector<typename E2::value_type> yt(y);
+    a.plus_assign(outer_prod(alpha * xt, yt));
+    return std::forward<M>(a);
+}
+
+// grc: A += alpha * x yᴴ                    Fortran: cgerc / zgerc
+template <class M, class T, class E1, class E2>
+M&& grc(M&& a, const T& alpha, const vector_expression<E1>& x, const vector_expression<E2>& y) {
+    return gr(std::forward<M>(a), alpha, x, conj(y));
+}
+
+}  // namespace blas_2
 }  // namespace mublas

@@ -4,6 +4,10 @@
 //   matrix_unary2<E, F>            转置类：trans(m) = m^T, herm(m) = conj(m)^T
 //   matrix_binary<E1, E2, F>       逐元素二元：m1 + m2, m1 - m2, element_prod, element_div
 //   matrix_binary_scalar1/2        s * m, m * s, m / s
+//   matrix_vector_binary1/2        prod(m, v), prod(v, m), prec_prod（第 8 步）
+//   vector_matrix_binary           outer_prod(u, v)（第 8 步）
+//
+// 文件中部还有矩阵范数 norm_1 / norm_inf / norm_frobenius（第 7 步）。
 //
 // 每个节点除 operator()(i, j) 外还实现 visit_row / visit_col，把"结构感知遍历"
 // 沿表达式树向下传递：例如 trans(m).visit_row(i) 就是 m.visit_col(i)。
@@ -345,6 +349,155 @@ typename type_traits<typename E::value_type>::real_type norm_frobenius(const mat
     detail::scaled_ssq<R> acc;
     for (size_type i = 0; i < e.size1(); ++i) e.visit_row(i, [&](size_type, const auto& v) { acc.add_value(v); });
     return acc.result();
+}
+
+// ===========================================================================
+// 矩阵-向量乘积（BLAS Level 2 的表达式形式）
+//
+//   matrix_vector_binary1<M, V, Acc>   prod(A, x)      r(i) = Σ_j A(i,j) x(j)
+//   matrix_vector_binary2<V, M, Acc>   prod(x, A)      r(j) = Σ_i x(i) A(i,j)   即 xᵀA
+//   vector_matrix_binary<V1, V2, F>    outer_prod(x,y) r(i,j) = x(i) y(j)
+//
+// 与逐元素节点不同，r(i) 不再是 O(1) 的：它是一次长度为 n 的内积。
+// 这里用 visit_row / visit_col 做内积，所以 A 是带状/三角/稀疏矩阵时只访问结构非零元。
+//
+// Acc 是累加类型：prod 用 value_type，prec_prod 用 precision_type（long double）。
+// ===========================================================================
+template <class E1, class E2, class Acc>
+class matrix_vector_binary1 : public vector_expression<matrix_vector_binary1<E1, E2, Acc>> {
+    using closure_e1 = typename E1::const_closure_type;
+    using closure_e2 = typename E2::const_closure_type;
+
+public:
+    using value_type = promote_t<typename E1::value_type, typename E2::value_type>;
+    using const_reference = value_type;
+    using reference = value_type;
+    using storage_category = dense_tag;
+    using const_closure_type = matrix_vector_binary1;
+    using closure_type = matrix_vector_binary1;
+    using const_iterator = indexed_iterator<const matrix_vector_binary1, value_type>;
+    using iterator = const_iterator;
+
+    matrix_vector_binary1(const E1& e1, const E2& e2) : e1_(e1), e2_(e2) { MUBLAS_CHECK_SIZE(e1.size2(), e2.size()); }
+
+    size_type size() const { return e1_.size1(); }
+    value_type operator()(size_type i) const {
+        Acc s = Acc();
+        e1_.visit_row(i, [&](size_type j, const auto& a) { s += Acc(a) * Acc(e2_(j)); });
+        return value_type(s);
+    }
+
+    const_iterator begin() const { return const_iterator(*this, 0); }
+    const_iterator end() const { return const_iterator(*this, size()); }
+
+    const closure_e1& expression1() const { return e1_; }
+    const closure_e2& expression2() const { return e2_; }
+
+private:
+    closure_e1 e1_;
+    closure_e2 e2_;
+};
+
+template <class E1, class E2, class Acc>
+class matrix_vector_binary2 : public vector_expression<matrix_vector_binary2<E1, E2, Acc>> {
+    using closure_e1 = typename E1::const_closure_type;
+    using closure_e2 = typename E2::const_closure_type;
+
+public:
+    using value_type = promote_t<typename E1::value_type, typename E2::value_type>;
+    using const_reference = value_type;
+    using reference = value_type;
+    using storage_category = dense_tag;
+    using const_closure_type = matrix_vector_binary2;
+    using closure_type = matrix_vector_binary2;
+    using const_iterator = indexed_iterator<const matrix_vector_binary2, value_type>;
+    using iterator = const_iterator;
+
+    matrix_vector_binary2(const E1& e1, const E2& e2) : e1_(e1), e2_(e2) { MUBLAS_CHECK_SIZE(e1.size(), e2.size1()); }
+
+    size_type size() const { return e2_.size2(); }
+    value_type operator()(size_type j) const {
+        Acc s = Acc();
+        e2_.visit_col(j, [&](size_type i, const auto& a) { s += Acc(e1_(i)) * Acc(a); });
+        return value_type(s);
+    }
+
+    const_iterator begin() const { return const_iterator(*this, 0); }
+    const_iterator end() const { return const_iterator(*this, size()); }
+
+    const closure_e1& expression1() const { return e1_; }
+    const closure_e2& expression2() const { return e2_; }
+
+private:
+    closure_e1 e1_;
+    closure_e2 e2_;
+};
+
+// r(i, j) = F(e1(i), e2(j))。第 i 行的结构非零元就是 e2 的存储元素，第 j 列就是 e1 的存储元素。
+template <class E1, class E2, class F>
+class vector_matrix_binary : public matrix_expression<vector_matrix_binary<E1, E2, F>> {
+    using closure_e1 = typename E1::const_closure_type;
+    using closure_e2 = typename E2::const_closure_type;
+
+public:
+    using value_type = typename F::result_type;
+    using const_reference = value_type;
+    using reference = value_type;
+    // 两侧都稠密才是稠密；否则结构非零元是两侧非零元的"笛卡尔积"，按稀疏处理
+    using storage_category = std::conditional_t<is_dense_v<typename E1::storage_category> &&
+                                                    is_dense_v<typename E2::storage_category>,
+                                                dense_tag, sparse_tag>;
+    using const_closure_type = vector_matrix_binary;
+    using closure_type = vector_matrix_binary;
+
+    vector_matrix_binary(const E1& e1, const E2& e2) : e1_(e1), e2_(e2) {}
+
+    size_type size1() const { return e1_.size(); }
+    size_type size2() const { return e2_.size(); }
+    value_type operator()(size_type i, size_type j) const { return F::apply(e1_(i), e2_(j)); }
+
+    template <class Fn>
+    void visit_row(size_type i, Fn&& f) const {
+        const auto a = e1_(i);
+        detail::for_each_stored(e2_, [&](size_type j, const auto& b) { f(j, F::apply(a, b)); });
+    }
+    template <class Fn>
+    void visit_col(size_type j, Fn&& f) const {
+        const auto b = e2_(j);
+        detail::for_each_stored(e1_, [&](size_type i, const auto& a) { f(i, F::apply(a, b)); });
+    }
+
+private:
+    closure_e1 e1_;
+    closure_e2 e2_;
+};
+
+template <class E1, class E2>
+auto prod(const matrix_expression<E1>& m, const vector_expression<E2>& v) {
+    using T = promote_t<typename E1::value_type, typename E2::value_type>;
+    return matrix_vector_binary1<E1, E2, T>(m(), v());
+}
+template <class E1, class E2>
+auto prod(const vector_expression<E1>& v, const matrix_expression<E2>& m) {
+    using T = promote_t<typename E1::value_type, typename E2::value_type>;
+    return matrix_vector_binary2<E1, E2, T>(v(), m());
+}
+template <class E1, class E2>
+auto prec_prod(const matrix_expression<E1>& m, const vector_expression<E2>& v) {
+    using T = promote_t<typename E1::value_type, typename E2::value_type>;
+    return matrix_vector_binary1<E1, E2, typename type_traits<T>::precision_type>(m(), v());
+}
+template <class E1, class E2>
+auto prec_prod(const vector_expression<E1>& v, const matrix_expression<E2>& m) {
+    using T = promote_t<typename E1::value_type, typename E2::value_type>;
+    return matrix_vector_binary2<E1, E2, typename type_traits<T>::precision_type>(v(), m());
+}
+
+// outer_prod(x, y) = x yᵀ（不取共轭；x yᴴ 请写 outer_prod(x, conj(y))）
+template <class E1, class E2>
+auto outer_prod(const vector_expression<E1>& e1, const vector_expression<E2>& e2) {
+    using F = scalar_multiplies<typename E1::value_type, typename E2::value_type>;
+    return vector_matrix_binary<E1, E2, F>(e1(), e2());
 }
 
 }  // namespace mublas
