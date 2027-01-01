@@ -3,7 +3,7 @@
 #pragma once
 
 #define MUBLAS_VERSION_MAJOR 0
-#define MUBLAS_VERSION_MINOR 10
+#define MUBLAS_VERSION_MINOR 11
 
 #include "config.hpp"
 #include "traits.hpp"
@@ -20,5 +20,6 @@
 #include "symmetric.hpp"
 #include "hermitian.hpp"
 #include "banded.hpp"
+#include "operation.hpp"
 #include "blas.hpp"
 #include "io.hpp"

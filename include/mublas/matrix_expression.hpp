@@ -6,6 +6,7 @@
 //   matrix_binary_scalar1/2        s * m, m * s, m / s
 //   matrix_vector_binary1/2        prod(m, v), prod(v, m), prec_prod（第 8 步）
 //   vector_matrix_binary           outer_prod(u, v)（第 8 步）
+//   matrix_matrix_binary           prod(m1, m2), prec_prod（第 11 步）
 //
 // 文件中部还有矩阵范数 norm_1 / norm_inf / norm_frobenius（第 7 步）。
 //
@@ -498,6 +499,58 @@ template <class E1, class E2>
 auto outer_prod(const vector_expression<E1>& e1, const vector_expression<E2>& e2) {
     using F = scalar_multiplies<typename E1::value_type, typename E2::value_type>;
     return vector_matrix_binary<E1, E2, F>(e1(), e2());
+}
+
+// ===========================================================================
+// 矩阵-矩阵乘积（第 11 步）
+//
+//   matrix_matrix_binary<M1, M2, Acc>   prod(A, B)   r(i,j) = Σ_k A(i,k) B(k,j)
+//
+// 与 Boost 一样，prod(A, B) 是惰性的：每读一个元素就做一次长度为 k 的内积。
+//   C = prod(A, B);            // 逐元素求值：n² 次内积，O(n³)，但没有分块、没有打包，缓存不友好
+//   C(0, 0) = prod(A, B)(0,0); // 只算一个元素：O(k)
+// 需要高性能时请用 axpy_prod / block_prod（operation.hpp）或 blas_3::gmm（blas.hpp）。
+// ===========================================================================
+template <class E1, class E2, class Acc>
+class matrix_matrix_binary : public matrix_expression<matrix_matrix_binary<E1, E2, Acc>> {
+    using closure_e1 = typename E1::const_closure_type;
+    using closure_e2 = typename E2::const_closure_type;
+
+public:
+    using value_type = promote_t<typename E1::value_type, typename E2::value_type>;
+    using const_reference = value_type;
+    using reference = value_type;
+    using storage_category = dense_tag;
+    using const_closure_type = matrix_matrix_binary;
+    using closure_type = matrix_matrix_binary;
+
+    matrix_matrix_binary(const E1& e1, const E2& e2) : e1_(e1), e2_(e2) { MUBLAS_CHECK_SIZE(e1.size2(), e2.size1()); }
+
+    size_type size1() const { return e1_.size1(); }
+    size_type size2() const { return e2_.size2(); }
+    value_type operator()(size_type i, size_type j) const {
+        Acc s = Acc();
+        e1_.visit_row(i, [&](size_type k, const auto& a) { s += Acc(a) * Acc(e2_(k, j)); });
+        return value_type(s);
+    }
+
+    const closure_e1& expression1() const { return e1_; }
+    const closure_e2& expression2() const { return e2_; }
+
+private:
+    closure_e1 e1_;
+    closure_e2 e2_;
+};
+
+template <class E1, class E2>
+auto prod(const matrix_expression<E1>& a, const matrix_expression<E2>& b) {
+    using T = promote_t<typename E1::value_type, typename E2::value_type>;
+    return matrix_matrix_binary<E1, E2, T>(a(), b());
+}
+template <class E1, class E2>
+auto prec_prod(const matrix_expression<E1>& a, const matrix_expression<E2>& b) {
+    using T = promote_t<typename E1::value_type, typename E2::value_type>;
+    return matrix_matrix_binary<E1, E2, typename type_traits<T>::precision_type>(a(), b());
 }
 
 }  // namespace mublas

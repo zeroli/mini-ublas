@@ -12,6 +12,7 @@
 // blas_3（矩阵-矩阵，第 11 步）三个命名空间。
 #pragma once
 
+#include "detail/gemm_kernel.hpp"
 #include "matrix.hpp"
 #include "triangular.hpp"
 #include "vector.hpp"
@@ -417,6 +418,8 @@ V&& hmv(V&& y, const T1& beta, const T2& alpha, const matrix_expression<E1>& a, 
 // 先把秩 1/2 更新求到稠密临时量中（也就解决了 x 是 A 的行/列时的别名问题），再 plus_assign：
 //   * 目标是 symmetric_matrix / hermitian_matrix 时，plus_assign 只更新存储三角（投影）；
 //   * 目标是普通 matrix 时，整个矩阵都被更新。
+}  // namespace blas_2
+
 namespace detail {
 // 数学上 x xᴴ、x yᴴ + y xᴴ 的对角线是实数，但浮点舍入可能留下 ±1e-17 的虚部，
 // 而 hermitian_matrix 拒绝非实数对角元。这里显式抹掉。
@@ -426,6 +429,8 @@ void force_real_diagonal(matrix<T>& t) {
         for (size_type i = 0; i < std::min(t.size1(), t.size2()); ++i) t(i, i) = T(type_traits<T>::real(t(i, i)));
 }
 }  // namespace detail
+
+namespace blas_2 {
 
 // sr: A += alpha x xᵀ                        Fortran: ?syr / ?spr
 template <class M, class T, class E>
@@ -473,4 +478,152 @@ M&& hr2(M&& a, const T& alpha, const vector_expression<E1>& x, const vector_expr
 }
 
 }  // namespace blas_2
+
+// ===========================================================================
+// blas_3：O(n³) 的矩阵-矩阵运算
+//
+// 所有乘积都先用 detail::gemm 求到稠密临时量 t 中（稠密操作数走分块打包内核，
+// 结构化/稀疏操作数走访问者内核），再与目标合并：
+//     C = beta·C + t       （beta == 0 时不读取 C 的旧值）
+// 目标是 symmetric_matrix / hermitian_matrix / triangular_matrix 时，合并只作用于存储的三角（投影）。
+// 经过临时量也意味着 C 可以与 A、B 重叠（例如 gmm(A, 0, 1, A, A) 计算 A²）。
+// ===========================================================================
+namespace detail {
+
+// t = alpha·A·B
+template <class T, class S, class E1, class E2>
+matrix<T> gemm_temp(const S& alpha, const matrix_expression<E1>& a, const matrix_expression<E2>& b) {
+    matrix<T> t(a().size1(), b().size2(), T());
+    gemm(t, T(alpha), a, b);
+    return t;
+}
+
+// C = beta·C + t
+template <class M, class S, class T>
+void scale_and_add(M& c, const S& beta, const matrix<T>& t) {
+    MUBLAS_CHECK_SIZE(c.size1(), t.size1());
+    MUBLAS_CHECK_SIZE(c.size2(), t.size2());
+    if (beta == S(0)) {
+        c.assign(t);
+    } else {
+        if (beta != S(1)) c *= beta;
+        c.plus_assign(t);
+    }
+}
+
+// 分块三角求解 A X = B（左侧，B 被 X 覆盖）。以下三角为例，把 A 按 NB 切块：
+//   for 每个对角块 k（自上而下）:
+//       X_k = A_kk⁻¹ B_k                     小规模的非分块求解（Level 2，O(NB²·nrhs)）
+//       B_rest -= A_rest,k · X_k             矩阵乘法（Level 3，走 gemm 分块内核）
+// 绝大部分浮点运算落在第二步的 gemm 中，于是求解也享受到了分块内核的缓存效率。
+// 上三角时块的顺序反过来（自下而上），更新的是上方的行。
+template <class TRI, size_type NB = 64, class E, class M>
+void blocked_trsm(const matrix_expression<E>& ae, M& b) {
+    using T = typename std::remove_reference_t<M>::value_type;
+    const E& a = ae();
+    const size_type n = a.size1();
+    MUBLAS_CHECK(a.size1() == a.size2(), bad_size, "triangular solve requires a square matrix");
+    MUBLAS_CHECK_SIZE(b.size1(), n);
+    const size_type nrhs = b.size2();
+    const size_type nblocks = (n + NB - 1) / NB;
+    for (size_type step = 0; step < nblocks; ++step) {
+        const size_type blk = TRI::is_lower ? step : nblocks - 1 - step;
+        const size_type k0 = blk * NB, k1 = std::min(n, k0 + NB);
+        auto bk = subrange(b, k0, k1, 0, nrhs);
+        inplace_solve(subrange(a, k0, k1, k0, k1), bk, TRI());
+        if constexpr (TRI::is_lower) {
+            if (k1 < n) {
+                auto br = subrange(b, k1, n, 0, nrhs);
+                gemm(br, T(-1), subrange(a, k1, n, k0, k1), bk);
+            }
+        } else {
+            if (k0 > 0) {
+                auto br = subrange(b, 0, k0, 0, nrhs);
+                gemm(br, T(-1), subrange(a, 0, k0, k0, k1), bk);
+            }
+        }
+    }
+}
+
+}  // namespace detail
+
+namespace blas_3 {
+
+// gmm: C = beta·C + alpha·A·B                Fortran: ?gemm（TRANSA/TRANSB 用 trans()/herm() 表达）
+template <class M, class T1, class T2, class E1, class E2>
+M&& gmm(M&& c, const T1& beta, const T2& alpha, const matrix_expression<E1>& a, const matrix_expression<E2>& b) {
+    using T = promote_t<T2, promote_t<typename E1::value_type, typename E2::value_type>>;
+    detail::scale_and_add(c, beta, detail::gemm_temp<T>(alpha, a, b));
+    return std::forward<M>(c);
+}
+
+// smm / hmm: 同 gmm，A 为对称 / Hermitian     Fortran: ?symm / ?hemm（SIDE 由参数顺序表达）
+template <class M, class T1, class T2, class E1, class E2>
+M&& smm(M&& c, const T1& beta, const T2& alpha, const matrix_expression<E1>& a, const matrix_expression<E2>& b) {
+    return gmm(std::forward<M>(c), beta, alpha, a, b);
+}
+template <class M, class T1, class T2, class E1, class E2>
+M&& hmm(M&& c, const T1& beta, const T2& alpha, const matrix_expression<E1>& a, const matrix_expression<E2>& b) {
+    return gmm(std::forward<M>(c), beta, alpha, a, b);
+}
+
+// srk: C = beta·C + alpha·A·Aᵀ               Fortran: ?syrk（TRANS='T' 时传 trans(A)）
+template <class M, class T1, class T2, class E>
+M&& srk(M&& c, const T1& beta, const T2& alpha, const matrix_expression<E>& a) {
+    using T = promote_t<T2, typename E::value_type>;
+    detail::scale_and_add(c, beta, detail::gemm_temp<T>(alpha, a, trans(a)));
+    return std::forward<M>(c);
+}
+
+// hrk: C = beta·C + alpha·A·Aᴴ（alpha、beta 为实数）   Fortran: cherk / zherk
+template <class M, class T1, class T2, class E>
+M&& hrk(M&& c, const T1& beta, const T2& alpha, const matrix_expression<E>& a) {
+    static_assert(!is_complex_v<T1> && !is_complex_v<T2>, "hrk: alpha and beta must be real");
+    using T = promote_t<T2, typename E::value_type>;
+    matrix<T> t = detail::gemm_temp<T>(alpha, a, herm(a));
+    detail::force_real_diagonal(t);
+    detail::scale_and_add(c, beta, t);
+    return std::forward<M>(c);
+}
+
+// sr2k: C = beta·C + alpha·(A·Bᵀ + B·Aᵀ)     Fortran: ?syr2k
+template <class M, class T1, class T2, class E1, class E2>
+M&& sr2k(M&& c, const T1& beta, const T2& alpha, const matrix_expression<E1>& a, const matrix_expression<E2>& b) {
+    using T = promote_t<T2, promote_t<typename E1::value_type, typename E2::value_type>>;
+    matrix<T> t = detail::gemm_temp<T>(alpha, a, trans(b));
+    detail::gemm(t, T(alpha), b, trans(a));
+    detail::scale_and_add(c, beta, t);
+    return std::forward<M>(c);
+}
+
+// hr2k: C = beta·C + alpha·A·Bᴴ + conj(alpha)·B·Aᴴ（beta 为实数）   Fortran: cher2k / zher2k
+template <class M, class T1, class T2, class E1, class E2>
+M&& hr2k(M&& c, const T1& beta, const T2& alpha, const matrix_expression<E1>& a, const matrix_expression<E2>& b) {
+    static_assert(!is_complex_v<T1>, "hr2k: beta must be real");
+    using T = promote_t<T2, promote_t<typename E1::value_type, typename E2::value_type>>;
+    matrix<T> t = detail::gemm_temp<T>(alpha, a, herm(b));
+    detail::gemm(t, T(type_traits<T2>::conj(alpha)), b, herm(a));
+    detail::force_real_diagonal(t);
+    detail::scale_and_add(c, beta, t);
+    return std::forward<M>(c);
+}
+
+// tmm: C = alpha·A·B，A 为三角矩阵            Fortran: ?trmm（三角性由 A 的类型表达）
+template <class M, class T, class E1, class E2>
+M&& tmm(M&& c, const T& alpha, const matrix_expression<E1>& a, const matrix_expression<E2>& b) {
+    using V = promote_t<T, promote_t<typename E1::value_type, typename E2::value_type>>;
+    c.assign(detail::gemm_temp<V>(alpha, a, b));
+    return std::forward<M>(c);
+}
+
+// tsm: B = alpha·A⁻¹·B，即解 A X = alpha·B     Fortran: ?trsm（SIDE='L'）
+// tag 指定 A 的三角；使用分块算法 detail::blocked_trsm
+template <class M, class T, class E, class TRI>
+M&& tsm(M&& b, const T& alpha, const matrix_expression<E>& a, TRI) {
+    if (alpha != T(1)) b *= alpha;
+    detail::blocked_trsm<TRI>(a, b);
+    return std::forward<M>(b);
+}
+
+}  // namespace blas_3
 }  // namespace mublas
