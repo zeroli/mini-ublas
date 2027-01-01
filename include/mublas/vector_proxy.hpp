@@ -51,8 +51,84 @@ using select_closure_t = std::conditional_t<std::is_const_v<V>, typename std::re
 
 struct closure_tag {};
 
+// ===========================================================================
+// vector_view_ops<D>：所有"可写向量视图"共享的赋值运算（CRTP 混入）
+// D 需提供 size()、operator()(i)、value_type；
+// vector_proxy、matrix_row/column 等都从这里获得 =、+=、assign、swap、迭代器 ...
+// ===========================================================================
+template <class D>
+class vector_view_ops {
+    D& self() { return static_cast<D&>(*this); }
+    const D& self() const { return static_cast<const D&>(*this); }
+
+public:
+    // 安全赋值：右侧可能与本视图重叠（例如 subrange(v,1,4) = subrange(v,0,3)）
+    template <class E>
+    D& operator=(const vector_expression<E>& e) {
+        return assign_from(e);
+    }
+    template <class E>
+    D& assign_from(const vector_expression<E>& e) {
+        vector<typename D::value_type> temp(e);
+        return assign(temp);
+    }
+    template <class E>
+    D& assign(const vector_expression<E>& e) {
+        detail::vector_assign<scalar_assign>(self(), e);
+        return self();
+    }
+    template <class E>
+    D& plus_assign(const vector_expression<E>& e) {
+        detail::vector_assign<scalar_plus_assign>(self(), e);
+        return self();
+    }
+    template <class E>
+    D& minus_assign(const vector_expression<E>& e) {
+        detail::vector_assign<scalar_minus_assign>(self(), e);
+        return self();
+    }
+    template <class E>
+    D& operator+=(const vector_expression<E>& e) {
+        vector<typename D::value_type> temp(self() + e);
+        return assign(temp);
+    }
+    template <class E>
+    D& operator-=(const vector_expression<E>& e) {
+        vector<typename D::value_type> temp(self() - e);
+        return assign(temp);
+    }
+    template <class T, class = std::enable_if_t<is_scalar_type_v<T>>>
+    D& operator*=(const T& t) {
+        detail::vector_assign_scalar<scalar_multiplies_assign>(self(), t);
+        return self();
+    }
+    template <class T, class = std::enable_if_t<is_scalar_type_v<T>>>
+    D& operator/=(const T& t) {
+        detail::vector_assign_scalar<scalar_divides_assign>(self(), t);
+        return self();
+    }
+
+    // 交换两个视图的元素（例如 LU 分解中的行交换）
+    template <class D2>
+    void swap(D2&& other) {
+        MUBLAS_CHECK_SIZE(self().size(), other.size());
+        using std::swap;
+        for (size_type i = 0; i < self().size(); ++i) {
+            typename D::value_type t = self()(i);
+            self()(i) = other(i);
+            other(i) = t;
+        }
+    }
+
+    // 迭代器
+    auto begin() { return indexed_iterator<D, typename D::reference>(self(), 0); }
+    auto end() { return indexed_iterator<D, typename D::reference>(self(), self().size()); }
+    auto begin() const { return indexed_iterator<const D, typename D::const_reference>(self(), 0); }
+    auto end() const { return indexed_iterator<const D, typename D::const_reference>(self(), self().size()); }
+};
+
 template <class V, class S>
-class vector_proxy : public vector_expression<vector_proxy<V, S>> {
+class vector_proxy : public vector_expression<vector_proxy<V, S>>, public vector_view_ops<vector_proxy<V, S>> {
     using plain_type = std::remove_const_t<V>;
     using data_closure = detail::select_closure_t<V>;
 
@@ -86,65 +162,10 @@ public:
     const_reference operator[](size_type i) const { return (*this)(i); }
     reference operator[](size_type i) { return (*this)(i); }
 
-    // ---- 赋值：注意代理之间的 operator= 是"复制元素"，而不是"重新绑定" ----
-    vector_proxy& operator=(const vector_proxy& p) {
-        vector<value_type> temp(p);
-        return assign(temp);
-    }
-    template <class E>
-    vector_proxy& operator=(const vector_expression<E>& e) {
-        // 安全赋值：右侧可能与本视图重叠（例如 subrange(v,1,4) = subrange(v,0,3)）
-        vector<value_type> temp(e);
-        return assign(temp);
-    }
-    template <class E>
-    vector_proxy& assign(const vector_expression<E>& e) {
-        detail::vector_assign<scalar_assign>(*this, e);
-        return *this;
-    }
-    template <class E>
-    vector_proxy& plus_assign(const vector_expression<E>& e) {
-        detail::vector_assign<scalar_plus_assign>(*this, e);
-        return *this;
-    }
-    template <class E>
-    vector_proxy& minus_assign(const vector_expression<E>& e) {
-        detail::vector_assign<scalar_minus_assign>(*this, e);
-        return *this;
-    }
-    template <class E>
-    vector_proxy& operator+=(const vector_expression<E>& e) {
-        vector<value_type> temp(*this + e);
-        return assign(temp);
-    }
-    template <class E>
-    vector_proxy& operator-=(const vector_expression<E>& e) {
-        vector<value_type> temp(*this - e);
-        return assign(temp);
-    }
-    template <class T, class = std::enable_if_t<is_scalar_type_v<T>>>
-    vector_proxy& operator*=(const T& t) {
-        detail::vector_assign_scalar<scalar_multiplies_assign>(*this, t);
-        return *this;
-    }
-    template <class T, class = std::enable_if_t<is_scalar_type_v<T>>>
-    vector_proxy& operator/=(const T& t) {
-        detail::vector_assign_scalar<scalar_divides_assign>(*this, t);
-        return *this;
-    }
-
-    // 交换两个视图的元素
-    void swap(vector_proxy& p) {
-        MUBLAS_CHECK_SIZE(size(), p.size());
-        using std::swap;
-        for (size_type i = 0; i < size(); ++i) swap((*this)(i), p(i));
-    }
-
-    // ---- 迭代器 ---------------------------------------------------------
-    iterator begin() { return iterator(*this, 0); }
-    iterator end() { return iterator(*this, size()); }
-    const_iterator begin() const { return const_iterator(*this, 0); }
-    const_iterator end() const { return const_iterator(*this, size()); }
+    // ---- 赋值：由 vector_view_ops 提供 ----------------------------------
+    // 代理之间的 operator= 是"复制元素"，而不是"重新绑定"
+    using vector_view_ops<vector_proxy>::operator=;
+    vector_proxy& operator=(const vector_proxy& p) { return this->assign_from(p); }
 
 private:
     void check() const {
