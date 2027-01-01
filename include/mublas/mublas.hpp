@@ -3,7 +3,7 @@
 #pragma once
 
 #define MUBLAS_VERSION_MAJOR 0
-#define MUBLAS_VERSION_MINOR 9
+#define MUBLAS_VERSION_MINOR 10
 
 #include "config.hpp"
 #include "traits.hpp"

@@ -20,6 +20,33 @@ struct layout_of<M, std::void_t<typename M::layout_type>> {
 template <class M>
 using layout_of_t = typename layout_of<M>::type;
 
+}  // namespace detail
+
+template <class E, class F>
+class matrix_unary2;
+
+namespace detail {
+
+// 推断矩阵表达式"底层数据"的布局，用来为 gmv、三角求解等选择访存友好的循环顺序：
+//   matrix<T, L>        -> L
+//   matrix_reference<M> -> M 的布局
+//   trans(e) / herm(e)  -> e 布局的转置（列主序矩阵的转置按行是连续的）
+//   其他表达式           -> row_major
+template <class E>
+struct preferred_layout {
+    using type = layout_of_t<E>;
+};
+template <class E>
+using preferred_layout_t = typename preferred_layout<E>::type;
+template <class E>
+struct preferred_layout<matrix_reference<E>> {
+    using type = preferred_layout_t<std::remove_const_t<E>>;
+};
+template <class E, class F>
+struct preferred_layout<matrix_unary2<E, F>> {
+    using type = typename preferred_layout_t<E>::transposed_layout;
+};
+
 // 按布局顺序（major 外层、minor 内层）遍历全部 (i, j)
 template <class L, class Fn>
 void for_each_index(size_type m, size_type n, Fn&& fn) {

@@ -24,7 +24,7 @@
 | `triangular_matrix<T, strict_lower>` | i > j | 上三角与对角 = 0 | n(n+1)/2 |
 | `symmetric_matrix<T, lower>` | i ≥ j | S(i,j) = S(j,i) | n(n+1)/2 |
 | `hermitian_matrix<T, lower>` | i ≥ j（对角必须为实数） | H(i,j) = conj(H(j,i)) | n(n+1)/2 |
-| `banded_matrix<T>(m, n, l, u)` | i-l ≤ j ≤ i+u | 带外 = 0 | max(m或n)·(l+u+1) |
+| `banded_matrix<T>(m, n, l, u)` | i-l ≤ j ≤ i+u | 带外 = 0 | (行主序 m / 列主序 n)·(l+u+1) |
 | `diagonal_matrix<T>` | i = j | 非对角 = 0 | n |
 
 `TRI` 参数就是第 3 步 `functional.hpp` 中的 `basic_triangle<Lower, Diag>`，它已经提供了

@@ -8,10 +8,11 @@
 //   * unit_* 的对角元恒为 1，strict_* 的对角元恒为 0；
 //   * 这些"结构元素"可以读，写入相同的值是无操作，写入其他值抛出 external_logic。
 //
-// 第 10 步会在本文件中加入三角求解 inplace_solve / solve。
+// 第 10 步：本文件末尾的三角求解 inplace_solve / solve。
 #pragma once
 
 #include "detail/structured.hpp"
+#include "matrix_proxy.hpp"
 
 namespace mublas {
 
@@ -219,5 +220,115 @@ public:
 private:
     data_closure data_;
 };
+
+// ===========================================================================
+// 三角求解（Fortran: ?trsv / ?tbsv / ?tpsv / ?trsm）
+//
+//   inplace_solve(A, b, tag)   解 A x = b，x 覆盖 b（b 是向量，或矩阵 B：解 A X = B）
+//   inplace_solve(b, A, tag)   解 x A = b（即 Aᵀ xᵀ = bᵀ）
+//   solve(A, b, tag) / solve(b, A, tag) / solve(A, B, tag)   返回新对象
+//
+// tag 取 lower / upper / unit_lower / unit_upper（与 Boost 的 lower_tag 等同名别名）。
+//   * 只读取 A 中 tag 指定的那个三角：A 可以是普通的稠密矩阵（例如 LU 分解的结果），
+//     另一半的内容被忽略；unit_* 不读取对角线（视为 1）。
+//   * 对角元为 0 时抛出 singular。
+// ===========================================================================
+namespace detail {
+
+template <class T>
+inline constexpr bool is_vector_expression_v =
+    std::is_base_of_v<vector_expression<std::remove_cv_t<std::remove_reference_t<T>>>,
+                      std::remove_cv_t<std::remove_reference_t<T>>>;
+
+// 解 A x = b（x 覆盖 b）。按 A 的布局选择两种等价的循环顺序：
+//   行形式（点积）：x(i) = (b(i) - Σ_{j 在 i 之前} A(i,j) x(j)) / A(i,i)    —— 沿行访问 A
+//   列形式（axpy）：x(j) = b(j) / A(j,j); 之后的 b(i) -= A(i,j) x(j)          —— 沿列访问 A
+// 两者都通过访问者遍历，因此对三角/带状矩阵只触及结构非零元（带状三角求解即 ?tbsv）。
+template <class TRI, class E, class V>
+void solve_vector(const E& a, V& b) {
+    static_assert(!TRI::is_strict, "strict triangular matrices are singular");
+    using T = promote_t<typename E::value_type, typename std::remove_reference_t<V>::value_type>;
+    const size_type n = a.size1();
+    MUBLAS_CHECK(a.size1() == a.size2(), bad_size, "triangular solve requires a square matrix");
+    MUBLAS_CHECK_SIZE(b.size(), n);
+    // (i, j) 是否位于"已求出的那一侧"：下三角为 j < i，上三角为 j > i
+    auto before = [](size_type i, size_type j) { return TRI::is_lower ? j < i : j > i; };
+    auto diag = [&](size_type k) {
+        const T d = a(k, k);
+        MUBLAS_CHECK(d != T(), singular, "zero on the diagonal of a triangular matrix");
+        return d;
+    };
+    auto for_each_k = [&](auto&& step) {
+        if constexpr (TRI::is_lower)
+            for (size_type k = 0; k < n; ++k) step(k);
+        else
+            for (size_type k = n; k-- > 0;) step(k);
+    };
+
+    if constexpr (is_row_major_v<preferred_layout_t<E>>) {
+        for_each_k([&](size_type i) {
+            T s = T(b(i));
+            a.visit_row(i, [&](size_type j, const auto& v) {
+                if (before(i, j)) s -= T(v) * T(b(j));
+            });
+            if constexpr (!TRI::is_unit) s /= diag(i);
+            b(i) = s;
+        });
+    } else {
+        for_each_k([&](size_type j) {
+            T xj = T(b(j));
+            if constexpr (!TRI::is_unit) {
+                xj /= diag(j);
+                b(j) = xj;
+            }
+            if (xj == T()) return;  // 这一列的更新全为 0
+            a.visit_col(j, [&](size_type i, const auto& v) {
+                if (before(i, j)) b(i) = T(b(i)) - T(v) * xj;
+            });
+        });
+    }
+}
+
+}  // namespace detail
+
+// A x = b
+template <class E, class V, class TRI, std::enable_if_t<detail::is_vector_expression_v<V>, int> = 0>
+void inplace_solve(const matrix_expression<E>& a, V&& b, TRI) {
+    detail::solve_vector<TRI>(a(), b);
+}
+// A X = B：逐列求解
+template <class E, class M, class TRI, std::enable_if_t<detail::is_matrix_expression_v<M>, int> = 0>
+void inplace_solve(const matrix_expression<E>& a, M&& b, TRI) {
+    MUBLAS_CHECK_SIZE(b.size1(), a().size1());
+    for (size_type j = 0; j < b.size2(); ++j) {
+        auto c = column(b, j);
+        detail::solve_vector<TRI>(a(), c);
+    }
+}
+// x A = b  <=>  Aᵀ x = b，Aᵀ 的三角类型是 TRI::transpose_type
+template <class V, class E, class TRI, std::enable_if_t<detail::is_vector_expression_v<V>, int> = 0>
+void inplace_solve(V&& b, const matrix_expression<E>& a, TRI) {
+    auto at = trans(a);
+    detail::solve_vector<typename TRI::transpose_type>(at, b);
+}
+
+template <class E1, class E2, class TRI>
+auto solve(const matrix_expression<E1>& a, const vector_expression<E2>& b, TRI tag) {
+    vector<promote_t<typename E1::value_type, typename E2::value_type>> x(b);
+    inplace_solve(a, x, tag);
+    return x;
+}
+template <class E1, class E2, class TRI>
+auto solve(const vector_expression<E1>& b, const matrix_expression<E2>& a, TRI tag) {
+    vector<promote_t<typename E1::value_type, typename E2::value_type>> x(b);
+    inplace_solve(x, a, tag);
+    return x;
+}
+template <class E1, class E2, class TRI>
+auto solve(const matrix_expression<E1>& a, const matrix_expression<E2>& b, TRI tag) {
+    matrix<promote_t<typename E1::value_type, typename E2::value_type>> x(b);
+    inplace_solve(a, x, tag);
+    return x;
+}
 
 }  // namespace mublas

@@ -13,6 +13,7 @@
 #pragma once
 
 #include "matrix.hpp"
+#include "triangular.hpp"
 #include "vector.hpp"
 
 #include <cmath>
@@ -310,25 +311,7 @@ void rotmg(T& d1, T& d2, T& x1, const T& y1, T (&param)[5]) {
 
 namespace detail {
 
-// 推断矩阵表达式"底层数据"的布局，用来为 gmv 选择访存友好的循环顺序：
-//   matrix<T, L>        -> L
-//   matrix_reference<M> -> M 的布局
-//   trans(e) / herm(e)  -> e 布局的转置（列主序矩阵的转置按行是连续的）
-//   其他表达式           -> row_major
-template <class E>
-struct preferred_layout {
-    using type = layout_of_t<E>;
-};
-template <class E>
-using preferred_layout_t = typename preferred_layout<E>::type;
-template <class E>
-struct preferred_layout<matrix_reference<E>> {
-    using type = preferred_layout_t<std::remove_const_t<E>>;
-};
-template <class E, class F>
-struct preferred_layout<matrix_unary2<E, F>> {
-    using type = typename preferred_layout_t<E>::transposed_layout;
-};
+// （detail::preferred_layout_t 定义在 detail/matrix_assign.hpp）
 
 // t = A x，按 A 的布局选择"点积形式"或"axpy 形式"
 template <class T, class E1, class E2>
@@ -358,7 +341,7 @@ vector<T> gemv_kernel(const matrix_expression<E1>& ae, const vector_expression<E
 }  // namespace detail
 
 // ===========================================================================
-// blas_2：O(n²) 的矩阵-向量运算（一般矩阵部分；三角/对称/Hermitian 见第 10 步）
+// blas_2：O(n²) 的矩阵-向量运算（第 8 步：一般矩阵；第 10 步：三角、对称、Hermitian）
 // ===========================================================================
 namespace blas_2 {
 
@@ -394,6 +377,99 @@ M&& gr(M&& a, const T& alpha, const vector_expression<E1>& x, const vector_expre
 template <class M, class T, class E1, class E2>
 M&& grc(M&& a, const T& alpha, const vector_expression<E1>& x, const vector_expression<E2>& y) {
     return gr(std::forward<M>(a), alpha, x, conj(y));
+}
+
+// ---- 三角 ------------------------------------------------------------------
+// 三角性质来自 A 的类型（triangular_matrix / triangular_adaptor / banded_matrix ...），
+// 访问者只遍历结构非零元，所以同一个函数覆盖了 full / packed / banded 三种 Fortran 变体。
+
+// tmv: x = A x                              Fortran: ?trmv / ?tpmv / ?tbmv
+template <class V, class E>
+V&& tmv(V&& x, const matrix_expression<E>& a) {
+    using T = promote_t<typename E::value_type, typename std::remove_reference_t<V>::value_type>;
+    vector<T> t = detail::gemv_kernel<T>(a, x);
+    x.assign(t);
+    return std::forward<V>(x);
+}
+
+// tsv: 解 A x = b，x 覆盖 b                 Fortran: ?trsv / ?tpsv / ?tbsv
+// tag 指定使用 A 的哪个三角（lower / upper / unit_lower / unit_upper）
+template <class V, class E, class TRI>
+V&& tsv(V&& x, const matrix_expression<E>& a, TRI tag) {
+    inplace_solve(a, x, tag);
+    return std::forward<V>(x);
+}
+
+// ---- 对称 / Hermitian 矩阵 × 向量 -------------------------------------------
+// smv: y = beta y + alpha A x，A 对称        Fortran: ?symv / ?spmv / ?sbmv
+// hmv: 同上，A 为 Hermitian                  Fortran: ?hemv / ?hpmv / ?hbmv
+// 对称性由 A 的类型（symmetric_matrix / hermitian_adaptor ...）负责，算法与 gmv 完全相同。
+template <class V, class T1, class T2, class E1, class E2>
+V&& smv(V&& y, const T1& beta, const T2& alpha, const matrix_expression<E1>& a, const vector_expression<E2>& x) {
+    return gmv(std::forward<V>(y), beta, alpha, a, x);
+}
+template <class V, class T1, class T2, class E1, class E2>
+V&& hmv(V&& y, const T1& beta, const T2& alpha, const matrix_expression<E1>& a, const vector_expression<E2>& x) {
+    return gmv(std::forward<V>(y), beta, alpha, a, x);
+}
+
+// ---- 对称 / Hermitian 秩更新 -------------------------------------------------
+// 先把秩 1/2 更新求到稠密临时量中（也就解决了 x 是 A 的行/列时的别名问题），再 plus_assign：
+//   * 目标是 symmetric_matrix / hermitian_matrix 时，plus_assign 只更新存储三角（投影）；
+//   * 目标是普通 matrix 时，整个矩阵都被更新。
+namespace detail {
+// 数学上 x xᴴ、x yᴴ + y xᴴ 的对角线是实数，但浮点舍入可能留下 ±1e-17 的虚部，
+// 而 hermitian_matrix 拒绝非实数对角元。这里显式抹掉。
+template <class T>
+void force_real_diagonal(matrix<T>& t) {
+    if constexpr (is_complex_v<T>)
+        for (size_type i = 0; i < std::min(t.size1(), t.size2()); ++i) t(i, i) = T(type_traits<T>::real(t(i, i)));
+}
+}  // namespace detail
+
+// sr: A += alpha x xᵀ                        Fortran: ?syr / ?spr
+template <class M, class T, class E>
+M&& sr(M&& a, const T& alpha, const vector_expression<E>& x) {
+    using V = promote_t<T, typename E::value_type>;
+    vector<V> xt(x);
+    matrix<V> t(outer_prod(alpha * xt, xt));
+    a.plus_assign(t);
+    return std::forward<M>(a);
+}
+
+// hr: A += alpha x xᴴ（alpha 为实数）         Fortran: cher / zher / chpr / zhpr
+template <class M, class T, class E>
+M&& hr(M&& a, const T& alpha, const vector_expression<E>& x) {
+    static_assert(!is_complex_v<T>, "hr: alpha must be real");
+    using V = promote_t<T, typename E::value_type>;
+    vector<V> xt(x);
+    matrix<V> t(outer_prod(alpha * xt, conj(xt)));
+    detail::force_real_diagonal(t);
+    a.plus_assign(t);
+    return std::forward<M>(a);
+}
+
+// sr2: A += alpha (x yᵀ + y xᵀ)             Fortran: ?syr2 / ?spr2
+template <class M, class T, class E1, class E2>
+M&& sr2(M&& a, const T& alpha, const vector_expression<E1>& x, const vector_expression<E2>& y) {
+    using V = promote_t<T, promote_t<typename E1::value_type, typename E2::value_type>>;
+    vector<V> xt(x), yt(y);
+    matrix<V> t(outer_prod(alpha * xt, yt));
+    t.plus_assign(outer_prod(alpha * yt, xt));
+    a.plus_assign(t);
+    return std::forward<M>(a);
+}
+
+// hr2: A += alpha x yᴴ + conj(alpha) y xᴴ   Fortran: cher2 / zher2 / chpr2 / zhpr2
+template <class M, class T, class E1, class E2>
+M&& hr2(M&& a, const T& alpha, const vector_expression<E1>& x, const vector_expression<E2>& y) {
+    using V = promote_t<T, promote_t<typename E1::value_type, typename E2::value_type>>;
+    vector<V> xt(x), yt(y);
+    matrix<V> t(outer_prod(alpha * xt, conj(yt)));
+    t.plus_assign(outer_prod(type_traits<T>::conj(alpha) * yt, conj(xt)));
+    detail::force_real_diagonal(t);
+    a.plus_assign(t);
+    return std::forward<M>(a);
 }
 
 }  // namespace blas_2
