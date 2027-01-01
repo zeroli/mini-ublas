@@ -10,6 +10,7 @@
 #pragma once
 
 #include "expression.hpp"
+#include "vector_expression.hpp"
 
 #include <utility>
 #include <vector>
@@ -301,6 +302,49 @@ template <class E1, class T2, class = std::enable_if_t<is_scalar_type_v<T2>>>
 auto operator/(const matrix_expression<E1>& e, const T2& s) {
     using F = scalar_divides<typename E1::value_type, T2>;
     return matrix_binary_scalar2<E1, T2, F>(e(), s);
+}
+
+// ===========================================================================
+// 矩阵范数（诱导范数 + Frobenius 范数），都通过访问者遍历，结构化/稀疏矩阵只看非零元
+//   norm_1(m)          max_j Σ_i |m_ij|     （最大列和）
+//   norm_inf(m)        max_i Σ_j |m_ij|     （最大行和）
+//   norm_frobenius(m)  sqrt(Σ |m_ij|²)      （带缩放）
+// ===========================================================================
+template <class E>
+typename type_traits<typename E::value_type>::real_type norm_1(const matrix_expression<E>& ae) {
+    using T = typename E::value_type;
+    using R = typename type_traits<T>::real_type;
+    const E& e = ae();
+    R m(0);
+    for (size_type j = 0; j < e.size2(); ++j) {
+        R s(0);
+        e.visit_col(j, [&](size_type, const auto& v) { s += type_traits<T>::type_abs(v); });
+        m = std::max(m, s);
+    }
+    return m;
+}
+
+template <class E>
+typename type_traits<typename E::value_type>::real_type norm_inf(const matrix_expression<E>& ae) {
+    using T = typename E::value_type;
+    using R = typename type_traits<T>::real_type;
+    const E& e = ae();
+    R m(0);
+    for (size_type i = 0; i < e.size1(); ++i) {
+        R s(0);
+        e.visit_row(i, [&](size_type, const auto& v) { s += type_traits<T>::type_abs(v); });
+        m = std::max(m, s);
+    }
+    return m;
+}
+
+template <class E>
+typename type_traits<typename E::value_type>::real_type norm_frobenius(const matrix_expression<E>& ae) {
+    using R = typename type_traits<typename E::value_type>::real_type;
+    const E& e = ae();
+    detail::scaled_ssq<R> acc;
+    for (size_type i = 0; i < e.size1(); ++i) e.visit_row(i, [&](size_type, const auto& v) { acc.add_value(v); });
+    return acc.result();
 }
 
 }  // namespace mublas

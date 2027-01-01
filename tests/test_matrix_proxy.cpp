@@ -35,6 +35,9 @@ TEST(row_column_in_expressions) {
     matrix<double> A = make3x3();
     vector<double> s = row(A, 0) + column(A, 0);  // (1,2,3) + (1,4,7)
     CHECK(vec_near(s, vector<double>{2, 6, 10}));
+    // 一元/标量节点会使用 E::const_iterator，视图必须提供
+    vector<double> t = 2.0 * row(A, 0) - (-column(A, 0));
+    CHECK(vec_near(t, vector<double>{3, 8, 13}));
     row(A, 2) += row(A, 0);
     CHECK(vec_near(row(A, 2), vector<double>{8, 10, 12}));
     noalias(column(A, 1)) -= column(A, 0);

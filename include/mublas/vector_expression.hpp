@@ -5,6 +5,8 @@
 //   vector_binary_scalar1<T, E, F> s * e
 //   vector_binary_scalar2<E, T, F> e * s, e / s
 //
+// 文件末尾是规约函数：sum、norm_1/2/inf、index_norm_inf、inner_prod、prec_inner_prod。
+//
 // 所有节点都只保存操作数的闭包（容器 -> 引用，节点 -> 值拷贝），
 // 构造时只做尺寸检查，不做任何计算；元素在被 operator()(i) 访问时才计算。
 #pragma once
@@ -251,6 +253,157 @@ template <class E1, class T2, class = std::enable_if_t<is_scalar_type_v<T2>>>
 auto operator/(const vector_expression<E1>& e, const T2& s) {
     using F = scalar_divides<typename E1::value_type, T2>;
     return vector_binary_scalar2<E1, T2, F>(e(), s);
+}
+
+// ===========================================================================
+// 规约（reduction）：把向量表达式归约为一个标量。
+//
+// 所有规约都通过 detail::for_each_stored 遍历元素：稠密表达式遍历全部下标，
+// 稀疏表达式（第 12 步）的迭代器只经过非零元，于是规约自动变成 O(nnz)。
+//
+//   sum(v)            Σ v_i
+//   norm_1(v)         Σ |v_i|               （|.| 为复数模长）
+//   norm_2(v)         sqrt(Σ |v_i|²)        （带缩放，避免上溢/下溢）
+//   norm_2_square(v)  Σ |v_i|²
+//   norm_inf(v)       max |v_i|
+//   index_norm_inf(v) 第一个取到 max |v_i| 的下标（空向量返回 0）
+//   inner_prod(a, b)  Σ a_i b_i             （不取共轭！复数共轭内积请用 inner_prod(conj(a), b)）
+//   prec_inner_prod   同上，但用 precision_type（long double）累加
+// ===========================================================================
+namespace detail {
+
+// 对表达式中"存储的"元素调用 f(index, value)
+template <class E, class F>
+void for_each_stored(const vector_expression<E>& ae, F&& f) {
+    const E& e = ae();
+    for (auto it = e.begin(); it != e.end(); ++it) f(it.index(), *it);
+}
+
+template <class E>
+using real_of_t = typename type_traits<typename E::value_type>::real_type;
+
+// 带缩放的平方和：返回 (scale, ssq) 使得 Σ x² = scale² · ssq。
+// 这是参考 BLAS dnrm2 的经典算法：始终用当前最大绝对值做分母，
+// 所以中间量都 ≤ 1，不会因为 x² 上溢（如 1e200）或下溢（如 1e-200）而失真。
+template <class R>
+struct scaled_ssq {
+    R scale = R(0);
+    R ssq = R(1);
+    void add(R a) {
+        if (a == R(0)) return;
+        if (scale < a) {
+            const R r = scale / a;
+            ssq = R(1) + ssq * r * r;
+            scale = a;
+        } else {
+            const R r = a / scale;
+            ssq += r * r;
+        }
+    }
+    template <class T>
+    void add_value(const T& t) {
+        using std::abs;
+        if constexpr (is_complex_v<T>) {
+            add(abs(t.real()));
+            add(abs(t.imag()));
+        } else {
+            add(abs(t));
+        }
+    }
+    R result() const { return scale * std::sqrt(ssq); }
+};
+
+}  // namespace detail
+
+template <class E>
+typename E::value_type sum(const vector_expression<E>& e) {
+    typename E::value_type s = typename E::value_type();
+    detail::for_each_stored(e, [&](size_type, const auto& v) { s += v; });
+    return s;
+}
+
+template <class E>
+detail::real_of_t<E> norm_1(const vector_expression<E>& e) {
+    using T = typename E::value_type;
+    detail::real_of_t<E> s(0);
+    detail::for_each_stored(e, [&](size_type, const auto& v) { s += type_traits<T>::type_abs(v); });
+    return s;
+}
+
+template <class E>
+detail::real_of_t<E> norm_2_square(const vector_expression<E>& e) {
+    using T = typename E::value_type;
+    detail::real_of_t<E> s(0);
+    detail::for_each_stored(e, [&](size_type, const auto& v) {
+        const auto a = type_traits<T>::type_abs(v);
+        s += a * a;
+    });
+    return s;
+}
+
+template <class E>
+detail::real_of_t<E> norm_2(const vector_expression<E>& e) {
+    detail::scaled_ssq<detail::real_of_t<E>> acc;
+    detail::for_each_stored(e, [&](size_type, const auto& v) { acc.add_value(v); });
+    return acc.result();
+}
+
+template <class E>
+detail::real_of_t<E> norm_inf(const vector_expression<E>& e) {
+    using T = typename E::value_type;
+    detail::real_of_t<E> m(0);
+    detail::for_each_stored(e, [&](size_type, const auto& v) { m = std::max(m, type_traits<T>::type_abs(v)); });
+    return m;
+}
+
+template <class E>
+size_type index_norm_inf(const vector_expression<E>& e) {
+    using T = typename E::value_type;
+    detail::real_of_t<E> m(-1);
+    size_type idx = 0;
+    detail::for_each_stored(e, [&](size_type i, const auto& v) {
+        const auto a = type_traits<T>::type_abs(v);
+        // 严格大于：并列时保留第一个（与 BLAS i?amax 一致）
+        if (a > m) {
+            m = a;
+            idx = i;
+        }
+    });
+    return idx;
+}
+
+namespace detail {
+
+// Σ a_i b_i，累加类型为 Acc。若某一侧是稀疏/结构化表达式，只遍历它的存储元素。
+template <class Acc, class E1, class E2>
+Acc inner_prod_impl(const vector_expression<E1>& ae1, const vector_expression<E2>& ae2) {
+    const E1& e1 = ae1();
+    const E2& e2 = ae2();
+    MUBLAS_CHECK_SIZE(e1.size(), e2.size());
+    Acc s = Acc();
+    if constexpr (!is_dense_v<typename E1::storage_category>) {
+        for_each_stored(e1, [&](size_type i, const auto& v) { s += Acc(v) * Acc(e2(i)); });
+    } else if constexpr (!is_dense_v<typename E2::storage_category>) {
+        for_each_stored(e2, [&](size_type i, const auto& v) { s += Acc(e1(i)) * Acc(v); });
+    } else {
+        for (size_type i = 0; i < e1.size(); ++i) s += Acc(e1(i)) * Acc(e2(i));
+    }
+    return s;
+}
+
+}  // namespace detail
+
+template <class E1, class E2>
+auto inner_prod(const vector_expression<E1>& e1, const vector_expression<E2>& e2) {
+    using T = promote_t<typename E1::value_type, typename E2::value_type>;
+    return detail::inner_prod_impl<T>(e1, e2);
+}
+
+template <class E1, class E2>
+auto prec_inner_prod(const vector_expression<E1>& e1, const vector_expression<E2>& e2) {
+    using T = promote_t<typename E1::value_type, typename E2::value_type>;
+    using P = typename type_traits<T>::precision_type;
+    return T(detail::inner_prod_impl<P>(e1, e2));
 }
 
 }  // namespace mublas

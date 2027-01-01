@@ -92,6 +92,8 @@ public:
     using storage_category = dense_tag;
     using const_closure_type = matrix_row;
     using closure_type = matrix_row;
+    using iterator = indexed_iterator<matrix_row, reference>;
+    using const_iterator = indexed_iterator<const matrix_row, const_reference>;
 
     matrix_row(M& data, size_type i) : data_(data), i_(i) { check(); }
     matrix_row(const data_closure& c, size_type i, closure_tag) : data_(c), i_(i) { check(); }
@@ -128,6 +130,8 @@ public:
     using storage_category = dense_tag;
     using const_closure_type = matrix_column;
     using closure_type = matrix_column;
+    using iterator = indexed_iterator<matrix_column, reference>;
+    using const_iterator = indexed_iterator<const matrix_column, const_reference>;
 
     matrix_column(M& data, size_type j) : data_(data), j_(j) { check(); }
     matrix_column(const data_closure& c, size_type j, closure_tag) : data_(c), j_(j) { check(); }
@@ -170,6 +174,8 @@ public:
     using storage_category = dense_tag;
     using const_closure_type = matrix_vector_proxy;
     using closure_type = matrix_vector_proxy;
+    using iterator = indexed_iterator<matrix_vector_proxy, reference>;
+    using const_iterator = indexed_iterator<const matrix_vector_proxy, const_reference>;
 
     matrix_vector_proxy(M& data, const S1& s1, const S2& s2) : data_(data), s1_(s1), s2_(s2) { check(); }
     matrix_vector_proxy(const matrix_vector_proxy&) = default;
