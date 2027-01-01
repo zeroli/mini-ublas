@@ -3,7 +3,7 @@
 #pragma once
 
 #define MUBLAS_VERSION_MAJOR 0
-#define MUBLAS_VERSION_MINOR 8
+#define MUBLAS_VERSION_MINOR 9
 
 #include "config.hpp"
 #include "traits.hpp"
@@ -16,5 +16,9 @@
 #include "matrix_expression.hpp"
 #include "matrix.hpp"
 #include "matrix_proxy.hpp"
+#include "triangular.hpp"
+#include "symmetric.hpp"
+#include "hermitian.hpp"
+#include "banded.hpp"
 #include "blas.hpp"
 #include "io.hpp"
