@@ -3,7 +3,7 @@
 #pragma once
 
 #define MUBLAS_VERSION_MAJOR 0
-#define MUBLAS_VERSION_MINOR 12
+#define MUBLAS_VERSION_MINOR 13
 
 #include "config.hpp"
 #include "traits.hpp"
@@ -24,4 +24,6 @@
 #include "matrix_sparse.hpp"
 #include "operation.hpp"
 #include "blas.hpp"
+#include "lu.hpp"
+#include "cholesky.hpp"
 #include "io.hpp"
