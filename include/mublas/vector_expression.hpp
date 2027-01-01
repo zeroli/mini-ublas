@@ -13,6 +13,8 @@
 
 #include "expression.hpp"
 
+#include <algorithm>
+
 namespace mublas {
 
 namespace detail {
@@ -40,6 +42,51 @@ public:
 private:
     It it_{};
     Fn fn_{};
+};
+
+// 归并迭代器：同时推进两个按下标递增的稀疏迭代器，走两者非零下标的"并集"。
+// 某一侧在当前下标没有存储元素时，按零元参与运算：
+//   a = {1:2, 4:5}, b = {4:1, 7:3}  ->  a + b 依次给出 (1,2) (4,6) (7,3)
+// 这就是 uBLAS 稀疏表达式 "只遍历非零元" 的核心机制。
+template <class It1, class It2, class F>
+class merge_iterator {
+    using value1 = std::decay_t<decltype(*std::declval<It1>())>;
+    using value2 = std::decay_t<decltype(*std::declval<It2>())>;
+
+public:
+    using iterator_category = std::forward_iterator_tag;
+    using value_type = typename F::result_type;
+    using difference_type = std::ptrdiff_t;
+    using reference = value_type;
+    using pointer = void;
+
+    merge_iterator() = default;
+    merge_iterator(It1 a, It1 a_end, It2 b, It2 b_end) : a_(a), a_end_(a_end), b_(b), b_end_(b_end) {}
+
+    size_type index() const {
+        if (a_ == a_end_) return b_.index();
+        if (b_ == b_end_) return a_.index();
+        return std::min(a_.index(), b_.index());
+    }
+    value_type operator*() const {
+        const size_type i = index();
+        const bool has_a = a_ != a_end_ && a_.index() == i;
+        const bool has_b = b_ != b_end_ && b_.index() == i;
+        return F::apply(has_a ? value1(*a_) : value1(), has_b ? value2(*b_) : value2());
+    }
+    merge_iterator& operator++() {
+        const size_type i = index();
+        if (a_ != a_end_ && a_.index() == i) ++a_;
+        if (b_ != b_end_ && b_.index() == i) ++b_;
+        return *this;
+    }
+    merge_iterator operator++(int) { auto t = *this; ++*this; return t; }
+    friend bool operator==(const merge_iterator& x, const merge_iterator& y) { return x.a_ == y.a_ && x.b_ == y.b_; }
+    friend bool operator!=(const merge_iterator& x, const merge_iterator& y) { return !(x == y); }
+
+private:
+    It1 a_{}, a_end_{};
+    It2 b_{}, b_end_{};
 };
 
 }  // namespace detail
@@ -82,7 +129,10 @@ private:
 
 // ===========================================================================
 // vector_binary<E1, E2, F>：r(i) = F(e1(i), e2(i))
-// 稠密情形使用 indexed_iterator；两侧都稀疏时的归并迭代器在第 12 步加入。
+// 稠密情形使用 indexed_iterator 逐下标求值；
+// 两侧都稀疏时（storage_category 为 sparse_tag）使用 merge_iterator 只走非零元的并集。
+// 注意：对 element_div 这样 F(0, 0) != 0 的运算，稀疏遍历会"跳过" 0/0，
+// 与 Boost.uBLAS 的行为相同——稀疏表达式默认假设 F(0, 0) = 0。
 // ===========================================================================
 template <class E1, class E2, class F>
 class vector_binary : public vector_expression<vector_binary<E1, E2, F>> {
@@ -96,7 +146,10 @@ public:
     using storage_category = binary_storage_t<typename E1::storage_category, typename E2::storage_category>;
     using const_closure_type = vector_binary;
     using closure_type = vector_binary;
-    using const_iterator = indexed_iterator<const vector_binary, const_reference>;
+    using const_iterator = std::conditional_t<
+        is_sparse_v<storage_category>,
+        detail::merge_iterator<typename closure_e1::const_iterator, typename closure_e2::const_iterator, F>,
+        indexed_iterator<const vector_binary, const_reference>>;
     using iterator = const_iterator;
 
     vector_binary(const E1& e1, const E2& e2) : e1_(e1), e2_(e2) { MUBLAS_CHECK_SIZE(e1.size(), e2.size()); }
@@ -105,8 +158,18 @@ public:
     const_reference operator()(size_type i) const { return F::apply(e1_(i), e2_(i)); }
     const_reference operator[](size_type i) const { return (*this)(i); }
 
-    const_iterator begin() const { return const_iterator(*this, 0); }
-    const_iterator end() const { return const_iterator(*this, size()); }
+    const_iterator begin() const {
+        if constexpr (is_sparse_v<storage_category>)
+            return const_iterator(e1_.begin(), e1_.end(), e2_.begin(), e2_.end());
+        else
+            return const_iterator(*this, 0);
+    }
+    const_iterator end() const {
+        if constexpr (is_sparse_v<storage_category>)
+            return const_iterator(e1_.end(), e1_.end(), e2_.end(), e2_.end());
+        else
+            return const_iterator(*this, size());
+    }
 
     const closure_e1& expression1() const { return e1_; }
     const closure_e2& expression2() const { return e2_; }

@@ -175,8 +175,9 @@ include/mublas/
 3. **不使用 Boost.MPL / enable_if 体操**，统一用 C++17 `if constexpr` 与 `std::conditional_t`。
 4. **检查**：Boost 只在调试模式检查越界与尺寸；本项目默认始终检查，
    定义 `MUBLAS_NO_CHECKS` 可关闭（便于性能测试）。
-5. 稀疏容器的非 const `operator()` 直接插入元素（类似 `std::map::operator[]`），
-   不实现 Boost 的 `sparse_vector_element` 代理。
+5. 稀疏容器的非 const `operator()` 返回代理引用（与 Boost 的 `sparse_vector_element`
+   思路相同，但复用了第 9 步的 `element_reference`）：读取不会插入零元，
+   写入零且元素不存在时也不插入（见 12-sparse.md）。
 
 ## 7. 构建与测试
 
