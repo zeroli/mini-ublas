@@ -95,7 +95,9 @@ void gemm_blocked(C& c, const S& alpha, const matrix_expression<E1>& ae, const m
     MUBLAS_CHECK_SIZE(c.size1(), m);
     MUBLAS_CHECK_SIZE(c.size2(), n);
 
-    std::vector<T> ap(Blk::MC * Blk::KC), bp(Blk::KC * Blk::NC);
+    // 缓冲区按实际问题规模裁剪：小矩阵 / LU 的窄面板更新不必每次分配并清零 1MB
+    std::vector<T> ap(round_up(std::min(Blk::MC, m), MR) * std::min(Blk::KC, k));
+    std::vector<T> bp(std::min(Blk::KC, k) * round_up(std::min(Blk::NC, n), NR));
     for (size_type jc = 0; jc < n; jc += Blk::NC) {
         const size_type nc = std::min(Blk::NC, n - jc);
         for (size_type pc = 0; pc < k; pc += Blk::KC) {

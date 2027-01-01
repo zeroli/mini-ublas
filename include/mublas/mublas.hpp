@@ -2,8 +2,8 @@
 // 随着各步骤的实现，这里会逐步加入新的头文件。
 #pragma once
 
-#define MUBLAS_VERSION_MAJOR 0
-#define MUBLAS_VERSION_MINOR 13
+#define MUBLAS_VERSION_MAJOR 1
+#define MUBLAS_VERSION_MINOR 0
 
 #include "config.hpp"
 #include "traits.hpp"

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(mini_ublas VERSION 0.0 LANGUAGES CXX)
+project(mini_ublas VERSION 1.0 LANGUAGES CXX)
 
 # mini-ublas 是纯头文件库：这里只声明一个 INTERFACE 目标供测试/示例链接
 set(CMAKE_CXX_STANDARD 17)
